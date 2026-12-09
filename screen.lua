@@ -35,6 +35,7 @@ local T               = require("ffi/util").template
 local MenuHelper  = require("menu_helper")
 local Party       = require("party")
 local ScreenBase  = require("screen_base")
+local Timer       = require("timer")
 
 local CalcBoard = lrequire("board")
 local Match     = lrequire("match")
@@ -102,14 +103,21 @@ function QuestionWidget:paintTo(bb, x, y)
 end
 
 -- ---------------------------------------------------------------------------
--- TimerBox — the countdown text, remembering where it was painted so a tick
--- refreshes only its own rectangle.
+-- TimerBox — the countdown text in a box of fixed width (that of "00:00"),
+-- remembering where it was painted, so a tick repaints only this rectangle
+-- and a narrower text leaves no old pixels beside it.
 -- ---------------------------------------------------------------------------
 
 local TimerBox = Widget:extend{ text_widget = nil }
 
+function TimerBox:init()
+    local probe = TextWidget:new{ text = "00:00", face = self.text_widget.face }
+    self.width = math.max(probe:getSize().w, self.text_widget:getSize().w)
+    probe:free()
+end
+
 function TimerBox:getSize()
-    return self.text_widget:getSize()
+    return Geom:new{ w = self.width, h = self.text_widget:getSize().h }
 end
 
 function TimerBox:setText(text)
@@ -118,8 +126,9 @@ end
 
 function TimerBox:paintTo(bb, x, y)
     local sz = self.text_widget:getSize()
-    self.dimen = Geom:new{ x = x, y = y, w = sz.w, h = sz.h }
-    self.text_widget:paintTo(bb, x, y)
+    self.dimen = Geom:new{ x = x, y = y, w = self.width, h = sz.h }
+    bb:paintRect(x, y, self.width, sz.h, Blitbuffer.COLOR_WHITE)
+    self.text_widget:paintTo(bb, x + math.floor((self.width - sz.w) / 2), y)
 end
 
 function TimerBox:free()
@@ -609,30 +618,41 @@ end
 
 -- Countdown (optional per-question time limit) ------------------------------
 
+-- The countdown reads a game-common Timer (paused while the reader sleeps)
+-- instead of taking one second off per tick: a tick runs late when a repaint
+-- is slow, and the question used to last longer than announced.
 function CalcScreen:_startCountdown(duration)
+    self:_stopCountdown()
     self.time_remaining = duration
-    self._tick_gen = (self._tick_gen or 0) + 1
     local gen = self._tick_gen
+    self._clock = Timer:new()
+    self._clock:start()
+    self._clock_base = duration
     self:schedule(1, function() self:_onTick(gen) end)
 end
 
 function CalcScreen:_stopCountdown()
     self._tick_gen = (self._tick_gen or 0) + 1
+    if self._clock then self._clock:stop() end
+    self._clock = nil
 end
 
 function CalcScreen:_onTick(gen)
-    if gen ~= self._tick_gen then return end
-    self.time_remaining = math.max(0, self.time_remaining - 1)
-    if self.timer_widget then
-        self.timer_widget:setText(self:_timerText())
-        local box = self.timer_widget.dimen
-        UIManager:setDirty(self, function() return "fast", box or self.dimen end)
-    end
+    if gen ~= self._tick_gen or not self._clock then return end
+    self.time_remaining = math.max(0, self._clock_base - math.floor(self._clock:getElapsed()))
     if self.time_remaining <= 0 then
         self:onRevealAnswer()
-    else
-        self:schedule(1, function() self:_onTick(gen) end)
+        return
     end
+    -- Only the countdown changes: repaint just its box (fixed size).
+    if self.timer_widget then
+        local text = self:_timerText()
+        if text ~= self.timer_widget.text_widget.text then
+            self.timer_widget:setText(text)
+            self:repaintPart(self.timer_widget)
+        end
+    end
+    self:schedule(1, function() self:_onTick(gen) end)
 end
 
 function CalcScreen:_timerText()
